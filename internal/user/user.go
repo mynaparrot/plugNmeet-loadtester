@@ -15,7 +15,6 @@ import (
 	"github.com/mynaparrot/plugnmeet-loadtester/internal/transport"
 	"github.com/mynaparrot/plugnmeet-protocol/plugnmeet"
 	"github.com/nats-io/nats.go"
-	"github.com/nats-io/nats.go/jetstream"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 )
@@ -100,7 +99,6 @@ type runner struct {
 
 	conn *nats.Conn
 	cfg  transport.SessionConfig
-	cc   jetstream.ConsumeContext
 
 	// media connection state (set once by startMedia)
 	media *media.Connection
@@ -138,7 +136,7 @@ type runner struct {
 	chatSeen bool
 
 	// env is the reused decode envelope (value type, only via &u.env), touched
-	// only from onMsg (serialized by nats.go's Consume loop).
+	// only from onMsg (serialized by nats.go's subscription dispatcher).
 	env plugnmeet.NatsMsgServerToClient
 
 	// seenKinds caches already-FirstSeen-reported event kinds (onMsg is the
@@ -247,7 +245,7 @@ func (u *runner) run(ctx context.Context, cancel context.CancelFunc) error {
 		return u.err("verifyToken.incomplete", fmt.Errorf("subjects/room/user empty"))
 	}
 
-	// c: connect + consumer
+	// c: connect + room-event subscription
 	t0 = time.Now()
 	conn, cerr := transport.ConnectNats(u.cfg)
 	if cerr != nil {
@@ -256,22 +254,14 @@ func (u *runner) run(ctx context.Context, cancel context.CancelFunc) error {
 	u.conn = conn
 	r.Record("connect", time.Since(t0))
 
-	js, jerr := jetstream.New(conn)
-	if jerr != nil {
-		return u.err("jetstream", jerr)
-	}
-	consumer, aerr := transport.AttachUserConsumer(ctx, js, u.cfg)
+	roomSub, aerr := transport.SubscribeUserRoomEvents(conn, u.cfg, u.onMsg)
 	if aerr != nil {
+		_ = conn.Drain()
 		return u.err("attachConsumer", aerr)
 	}
-	cc, cerr := consumer.Consume(u.onMsg)
-	if cerr != nil {
-		return u.err("consume", cerr)
-	}
-	u.cc = cc
 
 	if jerr := u.joinSequence(ctx); jerr != nil {
-		cc.Stop()
+		_ = roomSub.Unsubscribe()
 		_ = conn.Drain()
 		return jerr
 	}
@@ -286,11 +276,11 @@ func (u *runner) run(ctx context.Context, cancel context.CancelFunc) error {
 	u.startActions(ctx)
 
 	// Run-window expiry (or internal cancel): stop the media connection
-	// BEFORE cc.Stop()/conn.Drain() — the shutdownGrace window keeps the
-	// NATS consumer attached so departure broadcasts are recorded.
+	// BEFORE unsubscribing/draining — the shutdownGrace window keeps the
+	// room-event subscription attached so departure broadcasts are recorded.
 	<-ctx.Done()
 	u.stopMedia()
-	cc.Stop()
+	_ = roomSub.Unsubscribe()
 	_ = conn.Drain()
 	return nil
 }
@@ -729,19 +719,17 @@ func btoi(b bool) int {
 }
 
 // onMsg: decode the server envelope and dispatch by event.
-func (u *runner) onMsg(m jetstream.Msg) {
+func (u *runner) onMsg(m *nats.Msg) {
 	r := u.p.Rep
 	// Envelope reuse: proto.Unmarshal merges, so Reset first. Safe because
 	// every dispatcher decodes its own fresh sub-message, responder goroutines
 	// capture only extracted scalars (never proto pointers), and onMsg is
-	// serialized by nats.go's Consume loop.
+	// serialized by nats.go's subscription dispatcher.
 	proto.Reset(&u.env)
-	if err := proto.Unmarshal(m.Data(), &u.env); err != nil {
-		_ = m.Nak()
+	if err := proto.Unmarshal(m.Data, &u.env); err != nil {
 		r.AddError("badEnvelope")
 		return
 	}
-	_ = m.Ack()
 	ev := u.env.GetEvent()
 	r.Received(ev.String())
 	r.MsgRxAdd(1)
@@ -750,7 +738,7 @@ func (u *runner) onMsg(m jetstream.Msg) {
 	// caching avoids rebuilding the key string per message).
 	if _, seen := u.seenKinds[ev]; !seen {
 		u.seenKinds[ev] = struct{}{}
-		u.p.Rep.FirstSeen("event."+ev.String(), m.Subject())
+		u.p.Rep.FirstSeen("event."+ev.String(), m.Subject)
 	}
 
 	switch ev {

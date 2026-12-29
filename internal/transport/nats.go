@@ -1,7 +1,6 @@
 package transport
 
 import (
-	"context"
 	"fmt"
 	"net"
 	"net/url"
@@ -9,7 +8,6 @@ import (
 
 	"github.com/mynaparrot/plugnmeet-protocol/plugnmeet"
 	"github.com/nats-io/nats.go"
-	"github.com/nats-io/nats.go/jetstream"
 )
 
 // SessionConfig carries everything verifyToken returned plus the access token.
@@ -69,11 +67,17 @@ func ConnectNats(cfg SessionConfig) (*nats.Conn, error) {
 	return nats.Connect(natsURL, opts...)
 }
 
-// AttachUserConsumer grabs the server-pre-created per-user JetStream durable
-// consumer (name "{roomId}_{userId}"), mirroring SubscriptionHandler.ts.
-func AttachUserConsumer(ctx context.Context, js jetstream.JetStream, cfg SessionConfig) (jetstream.Consumer, error) {
-	// Client token only carries $JS.API.CONSUMER.INFO/MSG.NEXT/ACK — js.Stream()
-	// is not permitted.
-	durable := fmt.Sprintf("%s_%s", cfg.RoomID, cfg.UserID)
-	return js.Consumer(ctx, cfg.RoomStreamName, durable)
+// SubscribeUserRoomEvents subscribes to the fixed per-user push delivery subject,
+// mirroring the web client's push consumer subscription.
+func SubscribeUserRoomEvents(conn *nats.Conn, cfg SessionConfig, handler nats.MsgHandler) (*nats.Subscription, error) {
+	subject := fmt.Sprintf("_INBOX.%s.%s.events", cfg.RoomID, cfg.UserID)
+	sub, err := conn.Subscribe(subject, handler)
+	if err != nil {
+		return nil, err
+	}
+	if err := conn.Flush(); err != nil {
+		_ = sub.Unsubscribe()
+		return nil, err
+	}
+	return sub, nil
 }
