@@ -86,7 +86,10 @@ func Run(ctx context.Context, runID string, cfg Config, rep *report.Collector) (
 
 	httpClient := transport.NewClient(cfg.ServerURL, cfg.APIKey, cfg.APISecret)
 
-	// Rooms up first (sequential; the HTTP side is not the load target).
+	// Per-room admission policy: only rooms created by this run get an admin
+	// presenter (uIdx 0). Users joining an already-active room must be
+	// non-admin so the server's waiting-room admission applies normally.
+	roomCreated := make(map[string]bool, len(rooms))
 	for _, room := range rooms {
 		active, err := httpClient.IsRoomActive(room)
 		if err != nil {
@@ -94,6 +97,7 @@ func Run(ctx context.Context, runID string, cfg Config, rep *report.Collector) (
 		}
 		if active {
 			fmt.Println("room already active:", room)
+			roomCreated[room] = false
 		} else {
 			if err := httpClient.CreateRoom(room); err != nil {
 				return runID, fmt.Errorf("createRoom(%s): %w", room, err)
@@ -101,6 +105,7 @@ func Run(ctx context.Context, runID string, cfg Config, rep *report.Collector) (
 			// pnm-server applies its own default (unlimited); the create
 			// response carries no maxParticipants value to echo.
 			fmt.Println("room created:", room)
+			roomCreated[room] = true
 		}
 	}
 
@@ -124,7 +129,7 @@ func Run(ctx context.Context, runID string, cfg Config, rep *report.Collector) (
 	active := make([]churnRunner, 0)
 
 	spawn := func(room string, rIdx, uIdx, gen int) {
-		p, werr := buildParams(httpClient, rep, runID, room, rIdx, uIdx, gen, cfg)
+		p, werr := buildParams(httpClient, rep, runID, room, roomCreated[room], rIdx, uIdx, gen, cfg)
 		if werr != nil {
 			fmt.Println(werr)
 			return
@@ -184,8 +189,12 @@ func Run(ctx context.Context, runID string, cfg Config, rep *report.Collector) (
 				tr := active[i]
 				active = append(active[:i], active[i+1:]...)
 				// (a) leave-signal sends BEFORE cancel: expected is computed
-				// while the user is still counted in its room.
-				exp := rep.RoomLive(tr.room) - 1
+				// while the user is still counted in its room. A never-active
+				// (waiting) user is not part of the live population.
+				exp := rep.RoomLive(tr.room)
+				if rep.IsLive(tr.userID) {
+					exp--
+				}
 				if exp < 0 {
 					exp = 0
 				}
@@ -193,7 +202,7 @@ func Run(ctx context.Context, runID string, cfg Config, rep *report.Collector) (
 				rep.RecordSend("leaveOffline", tr.userID, time.Now(), exp)
 				// (b) immediate close.
 				tr.cancel()
-				rep.ChurnLeave(tr.room)
+				rep.ChurnLeave(tr.room, tr.userID)
 				// (c) refill the same role slot with a fresh id.
 				before := len(active)
 				spawn(tr.room, tr.rIdx, tr.uIdx, tr.gen+1)
@@ -215,15 +224,18 @@ func maximum(a, b int) int {
 }
 
 // buildParams builds one user's Params; gen ≥ 2 churn replacements get a
-// "-g<n>" id suffix so ids are never reused.
-func buildParams(c *transport.Client, rep *report.Collector, runID, room string, rIdx, uIdx, gen int, cfg Config) (user.Params, error) {
+// "-g<n>" id suffix so ids are never reused. Only the first user (uIdx 0) of
+// a room created by this run is an admin; churn replacements in that room
+// keep the same policy.
+func buildParams(c *transport.Client, rep *report.Collector, runID, room string, createdRoom bool, rIdx, uIdx, gen int, cfg Config) (user.Params, error) {
 	userID := fmt.Sprintf("lt-%s-%d-%d", runID, rIdx, uIdx)
 	if gen > 1 {
 		userID = fmt.Sprintf("%s-g%d", userID, gen)
 	}
 	name := names[(rIdx*cfg.Users+uIdx)%len(names)]
+	admin := createdRoom && uIdx == 0
 	t0 := time.Now()
-	token, err := c.GetJoinToken(room, name, userID, uIdx == 0)
+	token, err := c.GetJoinToken(room, name, userID, admin)
 	if err != nil {
 		return user.Params{}, fmt.Errorf("getJoinToken(%s): %w", userID, err)
 	}
@@ -233,7 +245,7 @@ func buildParams(c *transport.Client, rep *report.Collector, runID, room string,
 		RoomID:    room,
 		UserID:    userID,
 		Name:      name,
-		IsAdmin:   uIdx == 0,
+		IsAdmin:   admin,
 		Idx:       uIdx,
 		Token:     token,
 		Rep:       rep,

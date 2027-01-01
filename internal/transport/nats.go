@@ -21,6 +21,9 @@ type SessionConfig struct {
 	UserID         string
 	RoomStreamName string
 	Subjects       *plugnmeet.NatsSubjects
+	// TokenHandler, when set, supplies the latest token on connects/reconnects
+	// (mirrors the web client's tokenAuthenticator).
+	TokenHandler func() string
 	// OnReconnect is invoked on every NATS reconnect attempt (optional).
 	OnReconnect func()
 }
@@ -50,8 +53,12 @@ func ConnectNats(cfg SessionConfig) (*nats.Conn, error) {
 	}
 
 	name := fmt.Sprintf("plugnmeet-client-%s_%s", cfg.RoomID, cfg.UserID)
+	tokenOpt := nats.Token(cfg.AccessToken)
+	if cfg.TokenHandler != nil {
+		tokenOpt = nats.TokenHandler(cfg.TokenHandler)
+	}
 	opts := []nats.Option{
-		nats.Token(cfg.AccessToken),
+		tokenOpt,
 		nats.Name(name),
 		nats.NoEcho(),
 		nats.PingInterval(10 * time.Second),
@@ -67,16 +74,25 @@ func ConnectNats(cfg SessionConfig) (*nats.Conn, error) {
 	return nats.Connect(natsURL, opts...)
 }
 
+// Subscriber is the minimal connection surface needed to attach the private
+// room-event consumer.
+type Subscriber interface {
+	Subscribe(subject string, handler nats.MsgHandler) (*nats.Subscription, error)
+	Flush() error
+}
+
 // SubscribeUserRoomEvents subscribes to the fixed per-user push delivery subject,
 // mirroring the web client's push consumer subscription.
-func SubscribeUserRoomEvents(conn *nats.Conn, cfg SessionConfig, handler nats.MsgHandler) (*nats.Subscription, error) {
+func SubscribeUserRoomEvents(conn Subscriber, cfg SessionConfig, handler nats.MsgHandler) (*nats.Subscription, error) {
 	subject := fmt.Sprintf("_INBOX.%s.%s.events", cfg.RoomID, cfg.UserID)
 	sub, err := conn.Subscribe(subject, handler)
 	if err != nil {
 		return nil, err
 	}
 	if err := conn.Flush(); err != nil {
-		_ = sub.Unsubscribe()
+		if sub != nil {
+			_ = sub.Unsubscribe()
+		}
 		return nil, err
 	}
 	return sub, nil

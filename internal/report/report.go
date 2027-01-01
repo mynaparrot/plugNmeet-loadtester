@@ -25,6 +25,11 @@ type Collector struct {
 	joinedN    atomic.Int64
 	roomJoined map[string]int64 // joined count per room (guarded by mu)
 	roomLive   map[string]int64 // live joined users per room (guarded by mu)
+	roomWait   map[string]int64 // currently waiting users per room (guarded by mu)
+	// liveUsers and waitingUsers map each currently tracked user id to its room
+	// so removal only decrements a user that is still counted.
+	liveUsers    map[string]string // guarded by mu
+	waitingUsers map[string]string // guarded by mu
 
 	// mediaLive: live LiveKit connections per room (same pattern as roomLive).
 	mediaLive map[string]int64
@@ -142,6 +147,9 @@ func New() *Collector {
 		lat:          make(map[string][]time.Duration),
 		roomJoined:   make(map[string]int64),
 		roomLive:     make(map[string]int64),
+		roomWait:     make(map[string]int64),
+		liveUsers:    make(map[string]string),
+		waitingUsers: make(map[string]string),
 		mediaLive:    make(map[string]int64),
 		snd:          make(map[string]uint64),
 		rcv:          make(map[string]uint64),
@@ -169,12 +177,81 @@ func (c *Collector) AddError(kind string) { c.mu.Lock(); c.errs[kind]++; c.mu.Un
 func (c *Collector) AddReconnect()        { c.recon.Add(1) }
 func (c *Collector) Sent(ev string)       { c.mu.Lock(); c.snd[ev]++; c.mu.Unlock() }
 func (c *Collector) Received(ev string)   { c.mu.Lock(); c.rcv[ev]++; c.mu.Unlock() }
-func (c *Collector) AddJoined(room string) {
+func (c *Collector) AddJoined(room, userID string) {
 	c.mu.Lock()
 	c.roomJoined[room]++
-	c.roomLive[room]++
+	if _, live := c.liveUsers[userID]; !live {
+		c.liveUsers[userID] = room
+		c.roomLive[room]++
+	}
 	c.mu.Unlock()
 	c.joinedN.Add(1)
+}
+
+// AddWaiting records a user as currently waiting in the room. Waiting users
+// are never part of joined/live until they are admitted and active
+// initialization succeeds. Registration is idempotent per user ID.
+func (c *Collector) AddWaiting(room, userID string) {
+	c.mu.Lock()
+	if _, waiting := c.waitingUsers[userID]; !waiting {
+		c.waitingUsers[userID] = room
+		c.roomWait[room]++
+	}
+	c.mu.Unlock()
+}
+
+// RemoveWaiting drops a currently waiting user and decrements the global and
+// per-room gauges. It is idempotent, so non-waiting users are unaffected.
+func (c *Collector) RemoveWaiting(userID string) {
+	c.mu.Lock()
+	room, ok := c.waitingUsers[userID]
+	if ok {
+		delete(c.waitingUsers, userID)
+		if c.roomWait[room] > 0 {
+			c.roomWait[room]--
+			if c.roomWait[room] == 0 {
+				delete(c.roomWait, room)
+			}
+		}
+	}
+	c.mu.Unlock()
+}
+
+// Waiting returns the total number of users currently in the waiting room.
+func (c *Collector) Waiting() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.waitingTotalLocked()
+}
+
+func (c *Collector) waitingTotalLocked() int {
+	var n int
+	for _, v := range c.roomWait {
+		n += int(v)
+	}
+	return n
+}
+
+// IsLive reports whether userID is currently counted in the live population.
+func (c *Collector) IsLive(userID string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	_, ok := c.liveUsers[userID]
+	return ok
+}
+
+// RemoveLive drops a live user (session ended / failed) without touching churn
+// counters. It is idempotent so churn and session-end cleanup cannot double-count.
+func (c *Collector) RemoveLive(userID string) {
+	c.mu.Lock()
+	room, ok := c.liveUsers[userID]
+	if ok {
+		delete(c.liveUsers, userID)
+		if c.roomLive[room] > 0 {
+			c.roomLive[room]--
+		}
+	}
+	c.mu.Unlock()
 }
 
 // RoomLive returns the live (currently connected) joined count per room.
@@ -236,12 +313,15 @@ func (c *Collector) SetMemRes(r *resmon.MemResult) {
 // ChurnLeave counts a churn depature and decrements the population gauge.
 // The leave signals must be registered BEFORE this call (spec: expected is
 // computed while the user is still counted in the room).
-func (c *Collector) ChurnLeave(room string) {
+func (c *Collector) ChurnLeave(room, userID string) {
 	c.mu.Lock()
 	c.churnLeaves++
 	c.churnPop--
-	if c.roomLive[room] > 0 {
-		c.roomLive[room]-- // floor at 0 (paranoia guard; live > 0 in practice)
+	if _, live := c.liveUsers[userID]; live {
+		delete(c.liveUsers, userID)
+		if c.roomLive[room] > 0 {
+			c.roomLive[room]-- // floor at 0 (paranoia guard; live > 0 in practice)
+		}
 	}
 	if !c.churnPopSet || c.churnPop < c.churnPopMin {
 		c.churnPopMin = c.churnPop
@@ -472,7 +552,9 @@ type Snapshot struct {
 	RunDurationSec float64          `json:"run_duration_sec"`
 	TotalUsers     int              `json:"total_users"`
 	Joined         int              `json:"joined"`
+	Waiting        int              `json:"waiting,omitempty"`
 	RoomsJoined    map[string]int64 `json:"rooms_joined,omitempty"`
+	RoomsWaiting   map[string]int64 `json:"rooms_waiting,omitempty"`
 	RoomLiveJoined map[string]int64 `json:"rooms_live,omitempty"`
 
 	MediaLiveJoined map[string]int64 `json:"rooms_media_live,omitempty"`
@@ -554,6 +636,7 @@ func (c *Collector) Snapshot() Snapshot {
 		RunDurationSec: time.Since(c.start).Seconds(),
 		TotalUsers:     c.total,
 		Joined:         int(c.joinedN.Load()),
+		Waiting:        c.waitingTotalLocked(),
 		Errors:         copyInt(c.errs),
 	}
 	if len(c.roomJoined) > 1 {
@@ -564,6 +647,12 @@ func (c *Collector) Snapshot() Snapshot {
 		}
 		for k, v := range c.roomLive {
 			s.RoomLiveJoined[k] = v
+		}
+	}
+	if len(c.roomWait) > 0 {
+		s.RoomsWaiting = make(map[string]int64, len(c.roomWait))
+		for k, v := range c.roomWait {
+			s.RoomsWaiting[k] = v
 		}
 	}
 	if len(c.mediaLive) > 0 {
@@ -701,8 +790,8 @@ func percentile(list []time.Duration) *Phase {
 func (c *Collector) WriteSummary(runID string) {
 	s := c.Snapshot()
 	fmt.Print("\n========== SUMMARY ==========\n")
-	fmt.Printf("duration: %.0fs | users %d/%d joined | msgs rx: %d (core-subject: %d)\n",
-		s.RunDurationSec, s.Joined, s.TotalUsers, s.MessagesRx, s.CoreRx)
+	fmt.Printf("duration: %.0fs | users %d/%d joined%s | msgs rx: %d (core-subject: %d)\n",
+		s.RunDurationSec, s.Joined, s.TotalUsers, waitingSuffix(s), s.MessagesRx, s.CoreRx)
 	if len(s.RoomsJoined) > 0 {
 		ks := make([]string, 0, len(s.RoomsJoined))
 		for k := range s.RoomsJoined {
@@ -711,7 +800,7 @@ func (c *Collector) WriteSummary(runID string) {
 		sort.Strings(ks)
 		var line strings.Builder
 		for _, k := range ks {
-			fmt.Fprintf(&line, "%s live=%d joins=%d ", k, s.RoomLiveJoined[k], s.RoomsJoined[k])
+			fmt.Fprintf(&line, "%s live=%d joins=%d%s ", k, s.RoomLiveJoined[k], s.RoomsJoined[k], roomWaitingSuffix(s, k))
 		}
 		fmt.Printf("rooms: %s\n", line.String())
 	}
@@ -768,8 +857,8 @@ func (c *Collector) WriteSummary(runID string) {
 
 func textBlock(s Snapshot) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "duration: %.0fs | users %d/%d joined | msgs rx: %d (core: %d)\n",
-		s.RunDurationSec, s.Joined, s.TotalUsers, s.MessagesRx, s.CoreRx)
+	fmt.Fprintf(&b, "duration: %.0fs | users %d/%d joined%s | msgs rx: %d (core: %d)\n",
+		s.RunDurationSec, s.Joined, s.TotalUsers, waitingSuffix(s), s.MessagesRx, s.CoreRx)
 	if len(s.RoomsJoined) > 0 {
 		ks := make([]string, 0, len(s.RoomsJoined))
 		for k := range s.RoomsJoined {
@@ -778,7 +867,7 @@ func textBlock(s Snapshot) string {
 		sort.Strings(ks)
 		b.WriteString("rooms: ")
 		for _, k := range ks {
-			fmt.Fprintf(&b, "%s live=%d joins=%d ", k, s.RoomLiveJoined[k], s.RoomsJoined[k])
+			fmt.Fprintf(&b, "%s live=%d joins=%d%s ", k, s.RoomLiveJoined[k], s.RoomsJoined[k], roomWaitingSuffix(s, k))
 		}
 		b.WriteString("\n")
 	}
@@ -815,6 +904,20 @@ func textBlock(s Snapshot) string {
 	}
 	b.WriteString(toTextResources(s.Resources))
 	return b.String()
+}
+
+func waitingSuffix(s Snapshot) string {
+	if s.Waiting == 0 {
+		return ""
+	}
+	return fmt.Sprintf(" waiting=%d", s.Waiting)
+}
+
+func roomWaitingSuffix(s Snapshot, room string) string {
+	if n := s.RoomsWaiting[room]; n > 0 {
+		return fmt.Sprintf(" waiting=%d", n)
+	}
+	return ""
 }
 
 // printResources renders the host resources block (stdout variant).

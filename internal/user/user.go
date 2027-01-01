@@ -3,6 +3,7 @@ package user
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/rand"
 	"strings"
@@ -19,9 +20,10 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// Per-virtual-user lifecycle: run/joinSequence, steady-state timers, onMsg
-// and its thin dispatch, publish helpers. The action loops and the pnm-client
-// shape map live in actions.go/chat.go/notepad.go/whiteboard.go/presence.go.
+// Per-virtual-user lifecycle: run/initialHandshake/activeJoinSequence,
+// steady-state timers, onMsg and its thin dispatch, publish helpers. Waiting-
+// room admission reconnects before the active sequence. The action loops and
+// the pnm-client shape map live in actions.go/chat.go/notepad.go/whiteboard.go/presence.go.
 
 const (
 	pingInterval       = 10 * time.Second
@@ -76,36 +78,80 @@ type Params struct {
 // elapses (or a fatal per-user condition triggers an early close).
 func Run(ctx context.Context, p Params) error {
 	u := &runner{
-		p:          p,
-		token:      p.Token,
-		chInit:     make(chan *plugnmeet.NatsInitialData, 4),
-		chUL:       make(chan struct{}, 128),
-		peerSet:    make(map[string]struct{}),
-		seenKinds:  make(map[plugnmeet.NatsMsgServerToClientEvents]struct{}),
-		joinedSeen: make(map[string]struct{}),
+		p:           p,
+		token:       p.Token,
+		chInit:      make(chan *plugnmeet.NatsInitialData, 4),
+		chUL:        make(chan struct{}, 128),
+		admittedCh:  make(chan struct{}),
+		peerSet:     make(map[string]struct{}),
+		peerWaiting: make(map[string]bool),
+		seenKinds:   make(map[plugnmeet.NatsMsgServerToClientEvents]struct{}),
+		joinedSeen:  make(map[string]struct{}),
 	}
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	u.cancel = cancel
 	if err := u.run(runCtx, cancel); err != nil {
 		return err
 	}
-	// The internal cancel only fires for the 12-consecutive-ping case; for a
-	// normal expiry the parent ctx ends. In both cases run() drains cleanly.
+	// The internal cancel fires on 12 consecutive missed pings or SESSION_ENDED;
+	// for a normal expiry the parent ctx ends. In all cases run() drains cleanly.
 	return u.runErr
+}
+
+var errSessionEnded = errors.New("session ended")
+
+// natsConn is the connection surface used by the runner; *nats.Conn implements it.
+type natsConn interface {
+	Publish(subject string, data []byte) error
+	Subscribe(subject string, handler nats.MsgHandler) (*nats.Subscription, error)
+	Flush() error
+	Drain() error
+	Close()
+}
+
+type connectFunc func(transport.SessionConfig) (natsConn, error)
+
+// mediaConn is the per-user media connection surface; *media.Connection
+// implements it.
+type mediaConn interface {
+	Start(ctx context.Context) error
+	Stop()
 }
 
 type runner struct {
 	p Params
 
-	conn *nats.Conn
-	cfg  transport.SessionConfig
+	connMu  sync.RWMutex
+	conn    natsConn
+	roomSub *nats.Subscription
+	connect connectFunc
+	// connEpoch invalidates reconnect callbacks from a replaced connection.
+	connEpoch atomic.Uint64
+
+	msgMu sync.Mutex // serializes onMsg across a connection replacement window
+
+	cfg transport.SessionConfig
 
 	// media connection state (set once by startMedia)
-	media *media.Connection
+	media mediaConn
+	// newMedia is a test seam for constructing the media connection.
+	newMedia func(url, token string) mediaConn
 
 	idSeq atomic.Uint64 // msg id counter (atomic: send() is called from concurrent action goroutines)
 	mu    sync.Mutex
 	token string
+
+	// waiting-room state (admission is signalled from onMsg).
+	cancel             context.CancelFunc
+	sessionEnded       atomic.Bool
+	waiting            atomic.Bool
+	selfMetaKnown      atomic.Bool // a self USER_METADATA_UPDATE was processed
+	selfWaitForApprove atomic.Bool // latest self wait_for_approval value
+	admittedCh         chan struct{}
+	admitOnce          sync.Once
+	keepaliveOnce      sync.Once
+	peerWaiting        map[string]bool // guarded by mu (excluded from sync/peer selection)
 
 	// ping correlation (all guarded by mu)
 	lastPingSent time.Time
@@ -115,8 +161,8 @@ type runner struct {
 	onlineSent   time.Time
 
 	// media connection data from RES_MEDIA_SERVER_DATA (guarded by mu;
-	// written by onMsg — read once after joinSequence to start the media
-	// connection).
+	// written by onMsg — read once after activeJoinSequence to start the
+	// media connection).
 	mediaURL   string
 	mediaToken string
 
@@ -239,7 +285,6 @@ func (u *runner) run(ctx context.Context, cancel context.CancelFunc) error {
 		UserID:         vt.GetUserId(),
 		RoomStreamName: vt.GetRoomStreamName(),
 		Subjects:       vt.GetNatsSubjects(),
-		OnReconnect:    r.AddReconnect,
 	}
 	if u.cfg.Subjects == nil || u.cfg.RoomID == "" || u.cfg.UserID == "" {
 		return u.err("verifyToken.incomplete", fmt.Errorf("subjects/room/user empty"))
@@ -247,41 +292,227 @@ func (u *runner) run(ctx context.Context, cancel context.CancelFunc) error {
 
 	// c: connect + room-event subscription
 	t0 = time.Now()
-	conn, cerr := transport.ConnectNats(u.cfg)
+	conn, cerr := u.dialNats(u.cfg)
 	if cerr != nil {
 		return u.err("connect", cerr)
 	}
-	u.conn = conn
 	r.Record("connect", time.Since(t0))
 
-	roomSub, aerr := transport.SubscribeUserRoomEvents(conn, u.cfg, u.onMsg)
+	roomSub, aerr := u.subscribePrivateOn(conn)
 	if aerr != nil {
 		_ = conn.Drain()
 		return u.err("attachConsumer", aerr)
 	}
+	u.setConn(conn, roomSub)
 
-	if jerr := u.joinSequence(ctx); jerr != nil {
-		_ = roomSub.Unsubscribe()
-		_ = conn.Drain()
+	if jerr := u.initialHandshake(ctx); jerr != nil {
+		u.closeConn()
+		if errors.Is(jerr, errSessionEnded) {
+			return nil
+		}
 		return jerr
 	}
-	r.AddJoined(u.p.RoomID)
+	return u.runAfterInitial(ctx, cancel)
+}
 
-	// Media connection: started right after the join sequence when --media
-	// is on and the RES_MEDIA_SERVER_DATA fetch delivered a LiveKit
-	// url+token.
+func (u *runner) currentToken() string {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return u.token
+}
+
+func (u *runner) dialNats(cfg transport.SessionConfig) (natsConn, error) {
+	epoch := u.connEpoch.Add(1)
+	cfg.TokenHandler = u.currentToken
+	cfg.OnReconnect = func() {
+		// A replaced/draining connection must not add artificial reconnects.
+		if u.connEpoch.Load() == epoch {
+			u.p.Rep.AddReconnect()
+		}
+	}
+	if u.connect != nil {
+		return u.connect(cfg)
+	}
+	conn, err := transport.ConnectNats(cfg)
+	if err != nil {
+		return nil, err
+	}
+	return conn, nil
+}
+
+func (u *runner) subscribePrivateOn(conn natsConn) (*nats.Subscription, error) {
+	return transport.SubscribeUserRoomEvents(conn, u.cfg, u.onMsg)
+}
+
+func (u *runner) setConn(conn natsConn, sub *nats.Subscription) {
+	u.connMu.Lock()
+	u.conn = conn
+	u.roomSub = sub
+	u.connMu.Unlock()
+}
+
+func (u *runner) swapConn(conn natsConn, sub *nats.Subscription) natsConn {
+	u.connMu.Lock()
+	old := u.conn
+	u.conn = conn
+	u.roomSub = sub
+	u.connMu.Unlock()
+	return old
+}
+
+func (u *runner) closeConn() {
+	u.connMu.Lock()
+	conn := u.conn
+	sub := u.roomSub
+	u.conn = nil
+	u.roomSub = nil
+	u.connMu.Unlock()
+	if sub != nil {
+		_ = sub.Unsubscribe()
+	}
+	if conn != nil {
+		if u.sessionEnded.Load() {
+			conn.Close()
+		} else {
+			_ = conn.Drain()
+		}
+	}
+}
+
+func (u *runner) publish(subject string, data []byte) error {
+	u.connMu.RLock()
+	defer u.connMu.RUnlock()
+	if u.conn == nil {
+		return nats.ErrConnectionClosed
+	}
+	return u.conn.Publish(subject, data)
+}
+
+func (u *runner) subscribeChannel(subject string, handler nats.MsgHandler) error {
+	u.connMu.RLock()
+	defer u.connMu.RUnlock()
+	if u.conn == nil {
+		return nats.ErrConnectionClosed
+	}
+	_, err := u.conn.Subscribe(subject, handler)
+	return err
+}
+
+// runAfterInitial either waits for waiting-room approval before activating, or
+// activates immediately for a regular room. It owns cleanup of the connection.
+func (u *runner) runAfterInitial(ctx context.Context, cancel context.CancelFunc) error {
+	defer u.p.Rep.RemoveWaiting(u.cfg.UserID)
+	if u.sessionEnded.Load() || ctx.Err() != nil {
+		u.closeConn()
+		return nil
+	}
+	if u.waiting.Load() {
+		admitted, err := u.waitForAdmission(ctx, cancel)
+		if err != nil {
+			u.closeConn()
+			return err
+		}
+		if !admitted {
+			u.closeConn()
+			return nil
+		}
+		if u.sessionEnded.Load() || ctx.Err() != nil {
+			u.closeConn()
+			return nil
+		}
+	}
+
+	if err := u.activate(ctx, cancel); err != nil {
+		u.closeConn()
+		if errors.Is(err, errSessionEnded) {
+			return nil
+		}
+		return err
+	}
+
+	// Run-window expiry (or internal cancel): stop the media connection BEFORE
+	// unsubscribing/draining — the shutdownGrace window keeps the room-event
+	// subscription attached so departure broadcasts are recorded. SESSION_ENDED
+	// is different: the server has already removed the user, so close NATS
+	// immediately to avoid artificial reconnect attempts during the media tail.
+	<-ctx.Done()
+	if u.sessionEnded.Load() {
+		u.closeConn()
+		u.p.Rep.RemoveLive(u.cfg.UserID)
+		u.stopMedia()
+		return nil
+	}
+	u.stopMedia()
+	if u.runErr != nil {
+		u.p.Rep.RemoveLive(u.cfg.UserID)
+	}
+	u.closeConn()
+	return nil
+}
+
+// waitForAdmission keeps only the waiting-room keepalives running until the
+// user is approved, session-ended, or cancelled. On approval it replaces the
+// restricted waiting connection with a fresh one authenticated with the latest
+// renewed token.
+func (u *runner) waitForAdmission(ctx context.Context, cancel context.CancelFunc) (bool, error) {
+	u.startKeepalive(ctx, cancel)
+	select {
+	case <-ctx.Done():
+		return false, nil
+	case <-u.admittedCh:
+	}
+	u.p.Rep.RemoveWaiting(u.cfg.UserID)
+	if u.sessionEnded.Load() || ctx.Err() != nil {
+		return false, nil
+	}
+	if err := u.reconnectForAdmission(ctx); err != nil {
+		return false, err
+	}
+	if u.sessionEnded.Load() || ctx.Err() != nil {
+		return false, nil
+	}
+	u.waiting.Store(false)
+	return true, nil
+}
+
+func (u *runner) reconnectForAdmission(ctx context.Context) error {
+	cfg := u.cfg
+	cfg.AccessToken = u.currentToken()
+
+	newConn, err := u.dialNats(cfg)
+	if err != nil {
+		return u.err("admission.connect", err)
+	}
+	newSub, aerr := u.subscribePrivateOn(newConn)
+	if aerr != nil {
+		newConn.Close()
+		return u.err("admission.attachConsumer", aerr)
+	}
+	if u.sessionEnded.Load() || ctx.Err() != nil {
+		if newSub != nil {
+			_ = newSub.Unsubscribe()
+		}
+		newConn.Close()
+		return nil
+	}
+	old := u.swapConn(newConn, newSub)
+	if old != nil {
+		old.Close()
+	}
+	return nil
+}
+
+func (u *runner) activate(ctx context.Context, cancel context.CancelFunc) error {
+	if err := u.activeJoinSequence(ctx); err != nil {
+		return err
+	}
+	u.p.Rep.AddJoined(u.p.RoomID, u.cfg.UserID)
+
+	// Media connection: started right after the active join sequence when
+	// --media is on and RES_MEDIA_SERVER_DATA delivered a LiveKit url+token.
 	u.startMedia(ctx)
-
 	u.startSteadyState(ctx, cancel)
 	u.startActions(ctx)
-
-	// Run-window expiry (or internal cancel): stop the media connection
-	// BEFORE unsubscribing/draining — the shutdownGrace window keeps the
-	// room-event subscription attached so departure broadcasts are recorded.
-	<-ctx.Done()
-	u.stopMedia()
-	_ = roomSub.Unsubscribe()
-	_ = conn.Drain()
 	return nil
 }
 
@@ -304,7 +535,10 @@ func (u *runner) startMedia(ctx context.Context) {
 		if url != "" && token != "" {
 			break
 		}
-		if ctx.Err() != nil || time.Now().After(deadline) {
+		if ctx.Err() != nil {
+			return // cancellation is not a media-data timeout
+		}
+		if time.Now().After(deadline) {
 			u.p.Rep.AddError("media.noServerData")
 			return
 		}
@@ -314,15 +548,20 @@ func (u *runner) startMedia(ctx context.Context) {
 		case <-time.After(50 * time.Millisecond):
 		}
 	}
-	u.media = &media.Connection{
-		Mode:     u.p.MediaRole.Mode(),
-		URL:      url,
-		Token:    token,
-		RoomName: u.p.RoomID,
-		Label:    u.cfg.UserID,
-		Report:   u.p.Rep,
+	var conn mediaConn
+	if u.newMedia != nil {
+		conn = u.newMedia(url, token)
+	} else {
+		conn = &media.Connection{
+			Mode:     u.p.MediaRole.Mode(),
+			URL:      url,
+			Token:    token,
+			RoomName: u.p.RoomID,
+			Label:    u.cfg.UserID,
+			Report:   u.p.Rep,
+		}
 	}
-	conn := u.media
+	u.media = conn
 	go func() {
 		if err := conn.Start(ctx); err != nil {
 			if ctx.Err() == nil { // abort-at-close is not an error
@@ -372,14 +611,14 @@ func (u *runner) send(subject string, ev plugnmeet.NatsMsgClientToServerEvents, 
 	if err != nil {
 		return err
 	}
-	return u.conn.Publish(subject, b)
+	return u.publish(subject, b)
 }
 
 // rawPublish publishes a live-event payload that is already wire-format proto
 // (no NatsMsgClientToServer envelope) — used on chat.{roomId} and
 // dataChannel.{roomId}.
 func (u *runner) rawPublish(subject string, bin []byte) error {
-	return u.conn.Publish(subject, bin)
+	return u.publish(subject, bin)
 }
 
 func (u *runner) chatSubject() string {
@@ -391,7 +630,7 @@ func (u *runner) dataChannelSubject() string {
 }
 
 // sendPrivate delivers binMsg on REQ_PRIVATE_DATA_DELIVERY to a single peer
-// (same envelope machinery as joinSequence step h). kind is
+// (same envelope machinery as activeJoinSequence step h). kind is
 // PrivateDataDelivery.type (string, e.g. "CHAT" or a DataMsgBodyType name).
 func (u *runner) sendPrivate(to string, kind string, bin []byte) error {
 	header, err := protojson.Marshal(&plugnmeet.PrivateDataDelivery{
@@ -409,15 +648,21 @@ func (u *runner) sendPrivate(to string, kind string, bin []byte) error {
 	return serr
 }
 
-// pickPeer returns a random other user id from the last users-list chunks,
-// "" if there is no peer.
+// pickPeer returns a random approved other user id from the last users-list
+// chunks, "" if there is no eligible peer.
 func (u *runner) pickPeer() string {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	if len(u.peers) == 0 {
+	eligible := make([]string, 0, len(u.peers))
+	for _, id := range u.peers {
+		if !u.peerWaiting[id] {
+			eligible = append(eligible, id)
+		}
+	}
+	if len(eligible) == 0 {
 		return ""
 	}
-	return u.peers[rand.Intn(len(u.peers))]
+	return eligible[rand.Intn(len(eligible))]
 }
 
 func (u *runner) jsWorkerSubject() string {
@@ -428,27 +673,54 @@ func (u *runner) coreWorkerSubject() string {
 	return fmt.Sprintf("%s.%s.%s", u.cfg.Subjects.SystemCoreWorker, u.cfg.RoomID, u.cfg.UserID)
 }
 
-// joinSequence performs the exact pnm-client join order.
-func (u *runner) joinSequence(ctx context.Context) error {
-	subjs := u.cfg.Subjects
-	roomID := u.cfg.RoomID
+// initialHandshake requests initial data and decodes the initial self metadata
+// to decide whether the user must wait in the lobby before active room setup.
+func (u *runner) initialHandshake(ctx context.Context) error {
 	r := u.p.Rep
-
-	// d: REQ_INITIAL_DATA
 	t0 := time.Now()
 	if serr := u.send(u.jsWorkerSubject(), plugnmeet.NatsMsgClientToServerEvents_REQ_INITIAL_DATA, "", nil); serr != nil {
 		return u.err("send.initialData", serr)
 	}
 	r.Sent(plugnmeet.NatsMsgClientToServerEvents_REQ_INITIAL_DATA.String())
+	var initial *plugnmeet.NatsInitialData
 	select {
-	case initial := <-u.chInit:
-		_ = initial
+	case initial = <-u.chInit:
 	case <-ctx.Done():
+		if u.sessionEnded.Load() {
+			return errSessionEnded
+		}
 		return u.err("initialData.aborted", ctx.Err())
 	case <-time.After(initialDataTimeout):
 		return u.err("initialData.timeout", fmt.Errorf("no RES_INITIAL_DATA in 15s"))
 	}
 	r.Record("initialData", time.Since(t0))
+
+	lu := initial.GetLocalUser()
+	if lu == nil {
+		return u.err("initialData.localUserMissing", errors.New("RES_INITIAL_DATA has no local_user"))
+	}
+	u.selfPresenter.Store(lu.GetIsPresenter())
+	md, merr := parseUserMetadata(lu.GetMetadata())
+	if merr != nil {
+		return u.err("initialData.metadata.decode", merr)
+	}
+	if md.GetWaitForApproval() {
+		u.waiting.Store(true)
+		r.AddWaiting(u.p.RoomID, u.cfg.UserID)
+		// An approval update may already have arrived before initial data.
+		if u.selfMetaKnown.Load() && !u.selfWaitForApprove.Load() {
+			u.signalAdmitted()
+		}
+	}
+	return nil
+}
+
+// activeJoinSequence performs the pnm-client active join order after initial
+// data (and after the waiting-room admission reconnect when applicable).
+func (u *runner) activeJoinSequence(ctx context.Context) error {
+	subjs := u.cfg.Subjects
+	roomID := u.cfg.RoomID
+	r := u.p.Rep
 
 	// e: REQ_JOINED_USERS_LIST (chunked)
 	u.mu.Lock()
@@ -462,6 +734,9 @@ func (u *runner) joinSequence(ctx context.Context) error {
 	select {
 	case <-u.chUL: // join complete only at chunk == total-1 (signalled in onUsersList)
 	case <-ctx.Done():
+		if u.sessionEnded.Load() {
+			return errSessionEnded
+		}
 		return u.err("usersList.aborted", ctx.Err())
 	case <-time.After(usersListTimeout):
 		return u.err("usersList.timeout", fmt.Errorf("users list incomplete in 30s"))
@@ -496,7 +771,7 @@ func (u *runner) joinSequence(ctx context.Context) error {
 		default:
 			handler = func(_ *nats.Msg) { r.CoreRxAdd(1) } // sysPublic stays count-only
 		}
-		if _, serr := u.conn.Subscribe(subject, handler); serr != nil {
+		if serr := u.subscribeChannel(subject, handler); serr != nil {
 			return u.err("subscribe."+name, serr)
 		}
 	}
@@ -552,6 +827,9 @@ func (u *runner) joinSequence(ctx context.Context) error {
 func (u *runner) pickDonor() string {
 	u.mu.Lock()
 	defer u.mu.Unlock()
+	if u.peerWaiting[u.donorID] {
+		return ""
+	}
 	return u.donorID
 }
 
@@ -587,7 +865,7 @@ func (u *runner) syncTargets() []string {
 	seen := map[string]bool{u.cfg.UserID: true}
 	out := make([]string, 0, 3)
 	add := func(id string) {
-		if id == "" || seen[id] {
+		if id == "" || seen[id] || u.peerWaiting[id] {
 			return
 		}
 		seen[id] = true
@@ -603,12 +881,19 @@ func (u *runner) syncTargets() []string {
 	return out
 }
 
-// startSteadyState launches the four periodic timers. They end with ctx.
+// startSteadyState launches keepalive and active-room timers once. Waiting
+// users only get startKeepalive; active timers start after admission.
 func (u *runner) startSteadyState(ctx context.Context, cancel context.CancelFunc) {
-	go u.pingLoop(ctx, cancel)
+	u.startKeepalive(ctx, cancel)
 	go u.periodic(ctx, onlineListInterval, "onlineList", u.sendOnlineList)
-	go u.periodic(ctx, renewInterval, "renew", u.sendRenew)
 	go u.periodic(ctx, usersListInterval, "reconcile", u.sendUsersList)
+}
+
+func (u *runner) startKeepalive(ctx context.Context, cancel context.CancelFunc) {
+	u.keepaliveOnce.Do(func() {
+		go u.pingLoop(ctx, cancel)
+		go u.periodic(ctx, renewInterval, "renew", u.sendRenew)
+	})
 }
 
 type periodicFn func() error
@@ -718,13 +1003,54 @@ func btoi(b bool) int {
 	return 0
 }
 
+// parseUserMetadata decodes the protojson UserMetadata stored in a user's
+// metadata string. Empty metadata is the default (zero) metadata.
+func parseUserMetadata(raw string) (*plugnmeet.UserMetadata, error) {
+	md := new(plugnmeet.UserMetadata)
+	if raw == "" {
+		return md, nil
+	}
+	if err := (protojson.UnmarshalOptions{DiscardUnknown: true}).Unmarshal([]byte(raw), md); err != nil {
+		return nil, err
+	}
+	return md, nil
+}
+
+func (u *runner) signalAdmitted() {
+	if !u.waiting.Load() || u.admittedCh == nil {
+		return
+	}
+	u.admitOnce.Do(func() { close(u.admittedCh) })
+}
+
+func (u *runner) notePeerWaiting(userID string, waiting bool) {
+	if userID == "" {
+		return
+	}
+	u.mu.Lock()
+	if waiting {
+		if u.peerWaiting == nil {
+			u.peerWaiting = make(map[string]bool)
+		}
+		u.peerWaiting[userID] = true
+	} else if u.peerWaiting != nil {
+		delete(u.peerWaiting, userID)
+	}
+	u.mu.Unlock()
+}
+
 // onMsg: decode the server envelope and dispatch by event.
 func (u *runner) onMsg(m *nats.Msg) {
+	// A single dispatcher serializes one NATS connection; during a waiting
+	// reconnect the old and new connections briefly overlap, so serialize here.
+	u.msgMu.Lock()
+	defer u.msgMu.Unlock()
+
 	r := u.p.Rep
 	// Envelope reuse: proto.Unmarshal merges, so Reset first. Safe because
 	// every dispatcher decodes its own fresh sub-message, responder goroutines
-	// capture only extracted scalars (never proto pointers), and onMsg is
-	// serialized by nats.go's subscription dispatcher.
+	// capture only extracted scalars (never proto pointers), and msgMu
+	// serializes dispatch across connections.
 	proto.Reset(&u.env)
 	if err := proto.Unmarshal(m.Data, &u.env); err != nil {
 		r.AddError("badEnvelope")
@@ -768,22 +1094,27 @@ func (u *runner) onMsg(m *nats.Msg) {
 
 	// census for this event still counted by the top-level Received above.
 	case plugnmeet.NatsMsgServerToClientEvents_USER_METADATA_UPDATE:
-		// The server's presenter-switch signal: targeted promote+demote pair
-		// (MSG = protojson NatsKvUserInfo, same shape as USER_JOINED).
-		md := new(plugnmeet.NatsKvUserInfo)
-		if uerr := protojson.Unmarshal([]byte(u.env.GetMsg()), md); uerr != nil {
+		// MSG = protojson NatsUserMetadataUpdate; Metadata holds protojson
+		// UserMetadata. Self waitForApproval=false is the waiting-room admission.
+		upd := new(plugnmeet.NatsUserMetadataUpdate)
+		if uerr := protojson.Unmarshal([]byte(u.env.GetMsg()), upd); uerr != nil {
 			u.errNote("userMetadata.decode", uerr)
 			return
 		}
-		uid := md.GetUserId()
-		if md.GetIsPresenter() {
-			if uid == u.cfg.UserID {
-				u.selfPresenter.Store(true)
+		md, merr := parseUserMetadata(upd.GetMetadata())
+		if merr != nil {
+			u.errNote("userMetadata.metadata.decode", merr)
+			return
+		}
+		if upd.GetUserId() == u.cfg.UserID {
+			u.selfPresenter.Store(md.GetIsPresenter())
+			u.selfWaitForApprove.Store(md.GetWaitForApproval())
+			u.selfMetaKnown.Store(true)
+			if !md.GetWaitForApproval() {
+				u.signalAdmitted()
 			}
 		} else {
-			if uid == u.cfg.UserID {
-				u.selfPresenter.Store(false)
-			}
+			u.notePeerWaiting(upd.GetUserId(), md.GetWaitForApproval())
 		}
 
 	case plugnmeet.NatsMsgServerToClientEvents_USER_DISCONNECTED,
@@ -803,7 +1134,17 @@ func (u *runner) onMsg(m *nats.Msg) {
 		}
 
 	case plugnmeet.NatsMsgServerToClientEvents_DELIVERY_PRIVATE_DATA:
+		if u.waiting.Load() {
+			return
+		}
 		u.onPrivateDelivery(&u.env)
+
+	case plugnmeet.NatsMsgServerToClientEvents_SESSION_ENDED:
+		// Normal server-side termination (removed/room ended), not a failure.
+		u.sessionEnded.Store(true)
+		if u.cancel != nil {
+			u.cancel()
+		}
 
 	case plugnmeet.NatsMsgServerToClientEvents_RES_INITIAL_DATA:
 		init := new(plugnmeet.NatsInitialData)
@@ -822,8 +1163,8 @@ func (u *runner) onMsg(m *nats.Msg) {
 
 	case plugnmeet.NatsMsgServerToClientEvents_RES_MEDIA_SERVER_DATA:
 		// REQ_MEDIA_SERVER_DATA reply (protojson MediaServerConnInfo) — not
-		// decoded at all in core mode.
-		if u.p.MediaRole == media.RoleCore {
+		// decoded at all in core mode or while waiting in the lobby.
+		if u.waiting.Load() || u.p.MediaRole == media.RoleCore {
 			break
 		}
 		md := new(plugnmeet.MediaServerConnInfo)
@@ -837,6 +1178,9 @@ func (u *runner) onMsg(m *nats.Msg) {
 		u.mu.Unlock()
 
 	case plugnmeet.NatsMsgServerToClientEvents_RES_JOINED_USERS_LIST:
+		if u.waiting.Load() {
+			return
+		}
 		u.onUsersList(u.env.GetMsg())
 
 	case plugnmeet.NatsMsgServerToClientEvents_PONG:
@@ -873,6 +1217,9 @@ func (u *runner) onMsg(m *nats.Msg) {
 		}
 
 	case plugnmeet.NatsMsgServerToClientEvents_RESP_ONLINE_USERS_LIST:
+		if u.waiting.Load() {
+			return
+		}
 		kv := new(onlineIDs)
 		if err := json.Unmarshal([]byte(u.env.GetMsg()), kv); err != nil {
 			u.errNote("onlineList.decode", err)
@@ -934,13 +1281,29 @@ func (u *runner) onUsersList(msg string) {
 		if ui.GetUserId() == u.cfg.UserID || ui.GetUserId() == "" {
 			continue
 		}
+		md, merr := parseUserMetadata(ui.GetMetadata())
+		if merr != nil {
+			u.mu.Unlock()
+			u.errNote("usersList.metadata.decode", merr)
+			return
+		}
+		waiting := md.GetWaitForApproval()
+		if u.peerWaiting == nil {
+			u.peerWaiting = make(map[string]bool)
+		}
+		if waiting {
+			u.peerWaiting[ui.GetUserId()] = true
+		} else {
+			delete(u.peerWaiting, ui.GetUserId())
+		}
 		// users-list re-syncs re-deliver the same ids; the membership set
 		// keeps duplicates out (pickPeer keeps working off the slice).
 		if _, dup := u.peerSet[ui.GetUserId()]; !dup {
 			u.peerSet[ui.GetUserId()] = struct{}{}
 			u.peers = append(u.peers, ui.GetUserId())
 		}
-		if u.donorID == "" || ui.GetJoinedAt() < u.donorAt {
+		// Waiting-room users are not sync donors/targets (mirrors the client).
+		if !waiting && (u.donorID == "" || ui.GetJoinedAt() < u.donorAt) {
 			u.donorID = ui.GetUserId()
 			u.donorAt = ui.GetJoinedAt()
 		}
